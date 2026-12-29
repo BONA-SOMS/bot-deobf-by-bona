@@ -278,7 +278,7 @@ def analyze_vm_structure(source: str):
         findings.append("Indexed instruction / prototype table access")
         score += 1
 
-    remote_refs = re.findall(r"https?://[^\s\\"']+", source, re.I)
+    remote_refs = re.findall(r"https?://\S+", source, re.I)
     if remote_refs:
         findings.append(f"External URL literal(s) found: {len(remote_refs)}")
     vm_like = score >= 3

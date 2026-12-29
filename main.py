@@ -1,0 +1,238 @@
+import os
+import re
+import hashlib
+import logging
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request, HTTPException
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("bona-deobf")
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
+MAX_FILE_BYTES = 5 * 1024 * 1024
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required")
+if not WEBHOOK_SECRET:
+    raise RuntimeError("WEBHOOK_SECRET environment variable is required")
+if not PUBLIC_URL:
+    raise RuntimeError("RENDER_EXTERNAL_URL is missing; deploy this service on Render")
+
+bot_app = Application.builder().token(BOT_TOKEN).build()
+# Per-user short-lived state. It is intentionally in memory; a restart clears pending uploads.
+sessions = {}
+
+
+def detect_obfuscator(source: str):
+    low = source.lower()
+    hits = []
+    if "luraph" in low or "lpH" in source or "Luraph" in source:
+        hits.append(("Luraph-style", "Possible Luraph-family source; version needs engine-level verification."))
+    if "prometheus" in low or "prometheus" in source:
+        hits.append(("Prometheus-style", "Possible Prometheus marker; not proof of the exact protector."))
+    if "crustfuscator" in low or "crust" in low and "fusc" in low:
+        hits.append(("Crustfuscator-style", "Possible Crustfuscator marker."))
+    if "dexutility" in low or "dex utility" in low:
+        hits.append(("DEXUTILITY", "Possible DEXUTILITY serialized payload format."))
+    if not hits:
+        if re.search(r"\\x[0-9a-f]{2}|\\[0-9]{2,3}", source, re.I) and len(source) > 3000:
+            hits.append(("Unknown packed/encoded Lua", "Encoded strings detected; protector is not identified."))
+        else:
+            hits.append(("Plain/unknown Lua or Luau", "No reliable obfuscator signature found."))
+    return hits
+
+
+def clean_readability(source: str) -> str:
+    # Conservative whitespace-only cleanup. Does not execute or rewrite Lua expressions.
+    lines = [line.rstrip() for line in source.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    out = []
+    blank = 0
+    for line in lines:
+        if line.strip():
+            out.append(line)
+            blank = 0
+        else:
+            blank += 1
+            if blank <= 2:
+                out.append("")
+    return "\n".join(out).strip() + "\n"
+
+
+def report_for(source: str, filename: str, detections) -> str:
+    digest = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()
+    lines = [
+        "BONA DEOBF BOT — Analysis",
+        f"File: {filename}",
+        f"Size: {len(source.encode('utf-8', 'replace')):,} bytes",
+        f"Lines: {len(source.splitlines()):,}",
+        f"SHA-256: {digest}",
+        "",
+        "Detection:",
+    ]
+    for name, note in detections:
+        lines.append(f"• {name}: {note}")
+    lines += [
+        "",
+        "Safety: the uploaded Lua/Luau source was inspected as text only. It was NOT executed.",
+        "Result: detection is heuristic; it does not prove the protector or version.",
+    ]
+    return "\n".join(lines)
+
+
+def version_keyboard():
+    versions = ["v14.7", "v14.8", "v14.9", "v15", "v15.1", "Auto Select"]
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(v, callback_data="ver:" + v) for v in versions[i:i+2]]
+        for i in range(0, len(versions), 2)
+    ])
+
+
+def engine_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Recommended: BONA Static Analyzer", callback_data="engine:static")],
+        [InlineKeyboardButton("Other engines (not installed yet)", callback_data="engine:other")]
+    ])
+
+
+def method_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Readability Cleanup", callback_data="method:cleanup")],
+        [InlineKeyboardButton("Analyze Only", callback_data="method:analyze")],
+        [InlineKeyboardButton("Full Devirtualization (not available yet)", callback_data="method:full")],
+        [InlineKeyboardButton("Behavior Tracing (not available yet)", callback_data="method:trace")]
+    ])
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🧩 BONA DEOBF BOT\n\nSend me a .lua or .luau file. I will inspect it as text, detect likely obfuscator markers, and recommend an available engine.\n\nCurrent build: static analysis + safe whitespace cleanup. No uploaded code is executed."
+    )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    doc = msg.document
+    filename = doc.file_name or "uploaded.lua"
+    if not filename.lower().endswith((".lua", ".luau")):
+        await msg.reply_text("Please upload a .lua or .luau file.")
+        return
+    if doc.file_size and doc.file_size > MAX_FILE_BYTES:
+        await msg.reply_text("File too large. Current limit: 5 MB.")
+        return
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        raw = await tg_file.download_as_bytearray()
+        if len(raw) > MAX_FILE_BYTES:
+            await msg.reply_text("File too large. Current limit: 5 MB.")
+            return
+        source = bytes(raw).decode("utf-8-sig", errors="replace")
+    except Exception:
+        log.exception("Could not download uploaded file")
+        await msg.reply_text("I couldn't download that file. Please try again.")
+        return
+
+    detections = detect_obfuscator(source)
+    sessions[msg.from_user.id] = {
+        "source": source,
+        "filename": filename,
+        "detections": detections,
+        "version": "Auto Select",
+        "engine": "static",
+    }
+    summary = "\n".join("• " + name + " — " + note for name, note in detections)
+    await msg.reply_text("🔎 Detection result:\n" + summary + "\n\nVersion selection:", reply_markup=version_keyboard())
+
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    uid = query.from_user.id
+    session = sessions.get(uid)
+    if not session:
+        await query.edit_message_text("Your pending file expired. Please upload it again.")
+        return
+    data = query.data or ""
+    if data.startswith("ver:"):
+        session["version"] = data.split(":", 1)[1]
+        await query.edit_message_text(
+            f"Selected version: {session['version']}\n\nRecommended engine: BONA Static Analyzer. Choose an engine:",
+            reply_markup=engine_keyboard()
+        )
+    elif data == "engine:static":
+        session["engine"] = "static"
+        await query.edit_message_text("Engine selected: BONA Static Analyzer\n\nChoose a method:", reply_markup=method_keyboard())
+    elif data == "engine:other":
+        await query.edit_message_text("Other deobfuscation engines have not been integrated or verified yet. Choose the available static analyzer instead.")
+    elif data.startswith("method:"):
+        method = data.split(":", 1)[1]
+        if method in ("full", "trace"):
+            await query.edit_message_text(
+                "That method is not implemented in this hosted build yet. Full devirtualization and behavior tracing require a compatible, verified engine. Your uploaded code will not be executed."
+            )
+            return
+        source = session["source"]
+        filename = session["filename"]
+        if method == "analyze":
+            report = report_for(source, filename, session["detections"])
+            await query.edit_message_text("Analysis complete. Sending report…")
+            await context.bot.send_document(
+                chat_id=query.message.chat_id,
+                document=report.encode("utf-8"),
+                filename=filename + ".analysis.txt",
+                caption="BONA analysis report"
+            )
+        elif method == "cleanup":
+            cleaned = clean_readability(source)
+            await query.edit_message_text("Whitespace-only readability cleanup complete. Sending .lua file…")
+            await context.bot.send_document(
+                chat_id=query.message.chat_id,
+                document=cleaned.encode("utf-8"),
+                filename=filename.rsplit(".", 1)[0] + "_cleaned.lua",
+                caption="Conservative cleanup only; this does not decrypt or devirtualize protected code."
+            )
+        sessions.pop(uid, None)
+
+
+bot_app.add_handler(CommandHandler("start", start))
+bot_app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+bot_app.add_handler(CallbackQueryHandler(callbacks))
+
+
+@asynccontextmanager
+async def lifespan(api: FastAPI):
+    await bot_app.initialize()
+    await bot_app.start()
+    await bot_app.bot.set_webhook(
+        url=PUBLIC_URL + "/telegram/webhook",
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
+    log.info("Telegram webhook configured")
+    yield
+    await bot_app.bot.delete_webhook()
+    await bot_app.stop()
+    await bot_app.shutdown()
+
+
+api = FastAPI(title="BONA DEOBF BOT", lifespan=lifespan)
+
+
+@api.get("/")
+async def health():
+    return {"service": "BONA DEOBF BOT", "status": "online"}
+
+
+@api.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if secret != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
+    data = await request.json()
+    update = Update.de_json(data, bot_app.bot)
+    await bot_app.update_queue.put(update)
+    return {"ok": True}

@@ -1,6 +1,7 @@
 import os
 import re
 import hashlib
+import hmac
 import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
@@ -19,6 +20,8 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is required")
 if not WEBHOOK_SECRET:
     raise RuntimeError("WEBHOOK_SECRET environment variable is required")
+if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", WEBHOOK_SECRET):
+    raise RuntimeError("WEBHOOK_SECRET must contain only letters, numbers, underscores, or hyphens")
 if not PUBLIC_URL:
     raise RuntimeError("RENDER_EXTERNAL_URL is missing; deploy this service on Render")
 
@@ -284,14 +287,24 @@ def method_keyboard():
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🧩 BONA DEOBF BOT\n\nSend me a .lua or .luau file. I will inspect it as text, detect likely obfuscator markers, and recommend an available engine.\n\nCurrent build: static string deobfuscation + readability cleanup. Uploaded code is never executed."
+    if update.effective_message is None:
+        return
+    log.info("Handling /start from user_id=%s chat_id=%s",
+             update.effective_user.id if update.effective_user else "unknown",
+             update.effective_chat.id if update.effective_chat else "unknown")
+    await update.effective_message.reply_text(
+        "🧩 BONA DEOBF BOT\\n\\nSend me a .lua or .luau file. I will inspect it as text, detect likely obfuscator markers, and recommend an available engine.\\n\\nCurrent build: static string deobfuscation + readability cleanup. Uploaded code is never executed."
     )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
+    msg = update.effective_message
+    if msg is None or msg.document is None:
+        return
     doc = msg.document
+    log.info("Received document user_id=%s filename=%s bytes=%s",
+             update.effective_user.id if update.effective_user else "unknown",
+             doc.file_name, doc.file_size)
     filename = doc.file_name or "uploaded.lua"
     if not filename.lower().endswith((".lua", ".luau")):
         await msg.reply_text("Please upload a .lua or .luau file.")
@@ -393,26 +406,40 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 
+async def on_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    log.error("Telegram update handler failed: %s", context.error, exc_info=context.error)
+
+
 bot_app.add_handler(CommandHandler("start", start))
 bot_app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
 bot_app.add_handler(CallbackQueryHandler(callbacks))
+bot_app.add_error_handler(on_telegram_error)
 
 
 @asynccontextmanager
 async def lifespan(api: FastAPI):
     await bot_app.initialize()
     await bot_app.start()
+    webhook_url = PUBLIC_URL + "/telegram/webhook"
+    log.info("Starting Telegram application; webhook target=%s", webhook_url)
     await bot_app.bot.set_webhook(
-        url=PUBLIC_URL + "/telegram/webhook",
+        url=webhook_url,
         secret_token=WEBHOOK_SECRET,
         allowed_updates=Update.ALL_TYPES,
-        drop_pending_updates=True,
+        drop_pending_updates=False,
     )
-    log.info("Telegram webhook configured")
+    info = await bot_app.bot.get_webhook_info()
+    if info.url != webhook_url:
+        raise RuntimeError("Telegram webhook URL verification failed")
+    log.info("Telegram webhook ready: url=%s pending=%s",
+             info.url, info.pending_update_count)
     yield
-    await bot_app.bot.delete_webhook()
-    await bot_app.stop()
-    await bot_app.shutdown()
+    try:
+        # Keep the webhook registered across Render restarts/deploys.
+        await bot_app.stop()
+        await bot_app.shutdown()
+    except Exception:
+        log.exception("Error while stopping Telegram application")
 
 
 api = FastAPI(title="BONA DEOBF BOT", lifespan=lifespan)
@@ -423,12 +450,42 @@ async def health():
     return {"service": "BONA DEOBF BOT", "status": "online"}
 
 
+@api.get("/health")
+async def detailed_health():
+    try:
+        info = await bot_app.bot.get_webhook_info()
+        return {
+            "service": "BONA DEOBF BOT",
+            "status": "online",
+            "telegram_webhook_set": bool(info.url),
+            "webhook_matches_render_url": info.url == PUBLIC_URL + "/telegram/webhook",
+            "pending_updates": info.pending_update_count,
+            "last_webhook_error": info.last_error_message,
+        }
+    except Exception as exc:
+        log.exception("Health check could not query Telegram")
+        return {"service": "BONA DEOBF BOT", "status": "degraded",
+                "telegram_error": type(exc).__name__}
+
+
 @api.post("/telegram/webhook")
 async def telegram_webhook(request: Request):
     secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-    if secret != WEBHOOK_SECRET:
+    if not hmac.compare_digest(secret, WEBHOOK_SECRET):
+        log.warning("Rejected Telegram webhook: secret header missing or mismatched")
         raise HTTPException(status_code=403, detail="Invalid webhook secret")
-    data = await request.json()
-    update = Update.de_json(data, bot_app.bot)
-    await bot_app.update_queue.put(update)
-    return {"ok": True}
+    try:
+        data = await request.json()
+        update = Update.de_json(data, bot_app.bot)
+        if update is None:
+            raise ValueError("Telegram update payload could not be parsed")
+        log.info("Webhook received update_id=%s message=%s callback=%s",
+                 update.update_id, bool(update.effective_message),
+                 bool(update.callback_query))
+        await bot_app.update_queue.put(update)
+        return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception:
+        log.exception("Failed to accept Telegram webhook update")
+        raise HTTPException(status_code=400, detail="Invalid Telegram update")

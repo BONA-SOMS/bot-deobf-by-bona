@@ -62,6 +62,166 @@ def clean_readability(source: str) -> str:
     return "\n".join(out).strip() + "\n"
 
 
+def decode_lua_string_body(body: str) -> str:
+    """Decode common Lua short-string escapes without evaluating Lua code."""
+    # A string made only of 8-bit binary groups is also decoded when printable.
+    binary = re.fullmatch(r"(?:[01]{8})(?:\s+[01]{8})*", body)
+    if binary:
+        try:
+            decoded = "".join(chr(int(part, 2)) for part in body.split())
+            if all(ch.isprintable() or ch in "\r\n\t" for ch in decoded):
+                return decoded
+        except ValueError:
+            pass
+
+    out = []
+    i = 0
+    simple = {
+        "a": "\a", "b": "\b", "f": "\f", "n": "\n",
+        "r": "\r", "t": "\t", "v": "\v",
+        "\\": "\\", '"': '"', "'": "'",
+    }
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\" or i + 1 >= len(body):
+            out.append(ch)
+            i += 1
+            continue
+
+        nxt = body[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt == "z":
+            i += 2
+            while i < len(body) and body[i].isspace():
+                i += 1
+        elif nxt == "x" and i + 3 < len(body) and re.fullmatch(r"[0-9a-fA-F]{2}", body[i + 2:i + 4]):
+            out.append(chr(int(body[i + 2:i + 4], 16)))
+            i += 4
+        elif nxt.isdigit():
+            j = i + 1
+            while j < min(i + 4, len(body)) and body[j].isdigit():
+                j += 1
+            value = int(body[i + 1:j], 10)
+            if value <= 255:
+                out.append(chr(value))
+            else:
+                out.append(body[i:j])
+            i = j
+        elif nxt == "\n":
+            out.append("\n")
+            i += 2
+        elif nxt == "\r":
+            out.append("\n")
+            i += 2
+            if i < len(body) and body[i] == "\n":
+                i += 1
+        else:
+            # Keep unknown escapes unchanged rather than guessing their meaning.
+            out.append("\\" + nxt)
+            i += 2
+    return "".join(out)
+
+
+def quote_lua_string(value: str) -> str:
+    """Return a valid double-quoted Lua string."""
+    out = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 32 or code == 127:
+            out.append("\\%03d" % code)
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def deobfuscate_static(source: str):
+    """Apply safe, syntax-local string decoding; never execute uploaded code."""
+    out = []
+    i = 0
+    decoded_count = 0
+    n = len(source)
+
+    while i < n:
+        # Preserve Lua line comments.
+        if source.startswith("--", i):
+            # Preserve long comments too.
+            m = re.match(r"--\[(=*)\[", source[i:])
+            if m:
+                close = "]" + m.group(1) + "]"
+                end = source.find(close, i + len(m.group(0)))
+                if end == -1:
+                    out.append(source[i:])
+                    break
+                end += len(close)
+                out.append(source[i:end])
+                i = end
+            else:
+                end = source.find("\n", i)
+                if end == -1:
+                    out.append(source[i:])
+                    break
+                out.append(source[i:end])
+                i = end
+            continue
+
+        # Preserve Lua long-bracket strings without rewriting their contents.
+        long_open = re.match(r"\[(=*)\[", source[i:])
+        if long_open:
+            close = "]" + long_open.group(1) + "]"
+            end = source.find(close, i + len(long_open.group(0)))
+            if end == -1:
+                out.append(source[i:])
+                break
+            end += len(close)
+            out.append(source[i:end])
+            i = end
+            continue
+
+        # Decode only quoted short-string literals.
+        if source[i] in ("'", '"'):
+            quote = source[i]
+            j = i + 1
+            while j < n:
+                if source[j] == "\\":
+                    j += 2
+                    continue
+                if source[j] == quote:
+                    break
+                j += 1
+            if j >= n:
+                out.append(source[i:])
+                break
+
+            original = source[i + 1:j]
+            decoded = decode_lua_string_body(original)
+            if decoded != original:
+                out.append(quote_lua_string(decoded))
+                decoded_count += 1
+            else:
+                out.append(source[i:j + 1])
+            i = j + 1
+            continue
+
+        out.append(source[i])
+        i += 1
+
+    cleaned = clean_readability("".join(out))
+    return cleaned, decoded_count
+
+
 async def show_progress(status_message, completed: int, total: int, stage: str):
     """Display progress based on completed processing stages, not a fake timer."""
     percent = max(0, min(100, round((completed / total) * 100)))
@@ -116,7 +276,7 @@ def engine_keyboard():
 
 def method_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("Readability Cleanup", callback_data="method:cleanup")],
+        [InlineKeyboardButton("Deobfuscate (static)", callback_data="method:cleanup")],
         [InlineKeyboardButton("Analyze Only", callback_data="method:analyze")],
         [InlineKeyboardButton("Full Devirtualization (not available yet)", callback_data="method:full")],
         [InlineKeyboardButton("Behavior Tracing (not available yet)", callback_data="method:trace")]
@@ -125,7 +285,7 @@ def method_keyboard():
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🧩 BONA DEOBF BOT\n\nSend me a .lua or .luau file. I will inspect it as text, detect likely obfuscator markers, and recommend an available engine.\n\nCurrent build: static analysis + safe whitespace cleanup. No uploaded code is executed."
+        "🧩 BONA DEOBF BOT\n\nSend me a .lua or .luau file. I will inspect it as text, detect likely obfuscator markers, and recommend an available engine.\n\nCurrent build: static string deobfuscation + readability cleanup. Uploaded code is never executed."
     )
 
 
@@ -210,10 +370,10 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             output_name = filename + ".analysis.txt"
             caption = "BONA analysis report — static text inspection only."
         elif method == "cleanup":
-            cleaned = clean_readability(source)
+            cleaned, decoded_count = deobfuscate_static(source)
             output = cleaned.encode("utf-8")
-            output_name = filename.rsplit(".", 1)[0] + "_cleaned.lua"
-            caption = "Conservative whitespace cleanup only; no decryption or devirtualization."
+            output_name = filename.rsplit(".", 1)[0] + "_deobfuscated.lua"
+            caption = f"Static deobfuscation complete: decoded {decoded_count} string literal(s) and cleaned formatting. No code was executed; VM devirtualization is not included."
         else:
             await status.edit_text("Unknown method. Please upload the file again.")
             return

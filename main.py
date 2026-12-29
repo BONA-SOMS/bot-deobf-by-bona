@@ -251,17 +251,17 @@ def analyze_vm_structure(source: str):
     score = 0
 
     checks = [
-        (bool(re.search(r"function\\s+v\\d+\\s*\\([^)]*\\).*?while\\s+true\\s+do", source, re.S)),
+        (bool(re.search(r"function\s+v\d+\s*\([^)]*\).*?while\s+true\s+do", source, re.S)),
          "Nested state-machine functions", 1),
-        (bool(re.search(r"local\\s+function\\s+v\\d+\\s*\\([^)]*\\).*?return\\s+function\\s*\\(", source, re.S)),
+        (bool(re.search(r"local\s+function\s+v\d+\s*\([^)]*\).*?return\s+function\s*\(", source, re.S)),
          "Function factory / closure-based interpreter pattern", 1),
-        (bool(re.search(r"while\\s+true\\s+do", source)) and bool(re.search(r"if\\s*\\(?[^\\n]{0,100}\\bthen", source)),
+        (bool(re.search(r"while\s+true\s+do", source)) and bool(re.search(r"if\s*\(?[^\n]{0,100}\bthen", source)),
          "Loop-and-branch dispatch pattern", 1),
-        (bool(re.search(r"string\\.byte|\\bbyte\\s*\\(", source)) and bool(re.search(r"string\\.char|\\bchar\\s*\\(", source)),
+        (bool(re.search(r"string\.byte|\bbyte\s*\(", source)) and bool(re.search(r"string\.char|\bchar\s*\(", source)),
          "Byte-oriented string decoding helpers", 1),
-        (bool(re.search(r"table\\.concat|\\bconcat\\s*\\(", source)) and bool(re.search(r"\\bselect\\s*\\(", source)),
+        (bool(re.search(r"table\.concat|\bconcat\s*\(", source)) and bool(re.search(r"\bselect\s*\(", source)),
          "Packed constant / variadic helper pattern", 1),
-        (bool(re.search(r"\\bNaN\\b|ldexp", source)) and bool(re.search(r"tonumber|\\bbyte\\b", source)),
+        (bool(re.search(r"\bNaN\b|ldexp", source)) and bool(re.search(r"tonumber|\bbyte\b", source)),
          "Numeric constant or floating-point decoder helpers", 1),
     ]
     for matched, label, points in checks:
@@ -274,11 +274,11 @@ def analyze_vm_structure(source: str):
         score += 3
 
     # Look for common VM-related structure names without assuming they are present.
-    if re.search(r"local\\s+function\\s+v\\d+\\s*\\([^)]*\\).*?\\bv\\d+\\s*\\[\\s*\\d+\\s*\\]", source, re.S):
+    if re.search(r"local\s+function\s+v\d+\s*\([^)]*\).*?\bv\d+\s*\[\s*\d+\s*\]", source, re.S):
         findings.append("Indexed instruction / prototype table access")
         score += 1
 
-    remote_refs = re.findall(r"https?://[^\\s\\\"']+", source, re.I)
+    remote_refs = re.findall(r"https?://[^\s\\"']+", source, re.I)
     if remote_refs:
         findings.append(f"External URL literal(s) found: {len(remote_refs)}")
     vm_like = score >= 3

@@ -62,6 +62,22 @@ def clean_readability(source: str) -> str:
     return "\n".join(out).strip() + "\n"
 
 
+async def show_progress(status_message, completed: int, total: int, stage: str):
+    """Display progress based on completed processing stages, not a fake timer."""
+    percent = max(0, min(100, round((completed / total) * 100)))
+    binary = format(percent, "08b")
+    bar_filled = percent // 10
+    bar = "█" * bar_filled + "░" * (10 - bar_filled)
+    text = (
+        "🧩 BONA DEOBF BOT\\n\\n"
+        f"🔢 Binary: {binary}\\n"
+        f"📊 Progress: {percent}%\\n"
+        f"[{bar}]\\n\\n"
+        f"{stage}"
+    )
+    await status_message.edit_text(text)
+
+
 def report_for(source: str, filename: str, detections) -> str:
     digest = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()
     lines = [
@@ -174,27 +190,47 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "That method is not implemented in this hosted build yet. Full devirtualization and behavior tracing require a compatible, verified engine. Your uploaded code will not be executed."
             )
             return
+
         source = session["source"]
         filename = session["filename"]
+        total = 5
+        status = await query.message.reply_text(
+            "🧩 BONA DEOBF BOT\\n\\n🔢 Binary: 00000000\\n📊 Progress: 0%\\n[░░░░░░░░░░]\\n\\n⏳ Starting..."
+        )
+        await show_progress(status, 1, total, "[1/5] File loaded and ready ✅")
+        await show_progress(status, 2, total, "[2/5] Selected method validated ✅")
+
+        # Analyze stored text only; uploaded code is never executed.
+        detections = detect_obfuscator(source)
+        await show_progress(status, 3, total, "[3/5] Protector markers analyzed ✅")
+
         if method == "analyze":
-            report = report_for(source, filename, session["detections"])
-            await query.edit_message_text("Analysis complete. Sending report…")
-            await context.bot.send_document(
-                chat_id=query.message.chat_id,
-                document=report.encode("utf-8"),
-                filename=filename + ".analysis.txt",
-                caption="BONA analysis report"
-            )
+            report = report_for(source, filename, detections)
+            output = report.encode("utf-8")
+            output_name = filename + ".analysis.txt"
+            caption = "BONA analysis report — static text inspection only."
         elif method == "cleanup":
             cleaned = clean_readability(source)
-            await query.edit_message_text("Whitespace-only readability cleanup complete. Sending .lua file…")
-            await context.bot.send_document(
-                chat_id=query.message.chat_id,
-                document=cleaned.encode("utf-8"),
-                filename=filename.rsplit(".", 1)[0] + "_cleaned.lua",
-                caption="Conservative cleanup only; this does not decrypt or devirtualize protected code."
-            )
+            output = cleaned.encode("utf-8")
+            output_name = filename.rsplit(".", 1)[0] + "_cleaned.lua"
+            caption = "Conservative whitespace cleanup only; no decryption or devirtualization."
+        else:
+            await status.edit_text("Unknown method. Please upload the file again.")
+            return
+
+        await show_progress(status, 4, total, "[4/5] Output generated and prepared ✅")
+        await show_progress(status, 5, total, "[5/5] Export ready ✅")
+        await context.bot.send_document(
+            chat_id=query.message.chat_id,
+            document=output,
+            filename=output_name,
+            caption=caption
+        )
+        await status.edit_text(
+            "🧩 BONA DEOBF BOT\\n\\n🔢 Binary: 01100100\\n📊 Progress: 100%\\n[██████████]\\n\\n✅ Finished. Your file has been sent above."
+        )
         sessions.pop(uid, None)
+
 
 
 bot_app.add_handler(CommandHandler("start", start))

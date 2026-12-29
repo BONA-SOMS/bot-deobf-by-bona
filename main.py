@@ -137,7 +137,7 @@ def quote_lua_string(value: str) -> str:
         elif ch == '"':
             out.append('\\"')
         elif ch == "\n":
-            out.append("\\n")
+            out.append("\n")
         elif ch == "\r":
             out.append("\\r")
         elif ch == "\t":
@@ -293,7 +293,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
              update.effective_user.id if update.effective_user else "unknown",
              update.effective_chat.id if update.effective_chat else "unknown")
     await update.effective_message.reply_text(
-        "🧩 BONA DEOBF BOT\\n\\nSend me a .lua or .luau file. I will inspect it as text, detect likely obfuscator markers, and recommend an available engine.\\n\\nCurrent build: static string deobfuscation + readability cleanup. Uploaded code is never executed."
+        "🧩 BONA DEOBF BOT\n\nSend me a .lua or .luau file. I will inspect it as text, detect likely obfuscator markers, and recommend an available engine.\n\nCurrent build: static string deobfuscation + readability cleanup. Uploaded code is never executed."
     )
 
 

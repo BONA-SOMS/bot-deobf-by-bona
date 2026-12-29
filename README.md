@@ -6,7 +6,9 @@ Telegram bot for Lua/Luau file inspection.
 
 - Telegram webhook deployment on Render.
 - Accepts `.lua` and `.luau` documents up to 5 MB.
-- Heuristic obfuscator-marker detection (not proof of protector/version).
+- Heuristic obfuscator-marker detection, including LuaObfuscator.com banner recognition (not proof of protector/version).
+- Static VM-structure analysis for interpreter-like functions, dispatch loops, byte/string decoders, prototype/instruction-table patterns, and external URL literals.
+- VM analysis report export through the Telegram menu; reports clearly distinguish VM indicators from actual devirtualization.
 - Hybrid selection flow: version → recommended engine → method.
 - Analyze Only report.
 - Conservative whitespace-only Readability Cleanup.
@@ -14,7 +16,7 @@ Telegram bot for Lua/Luau file inspection.
 
 ## Not implemented yet
 
-Full devirtualization, behavior tracing, and third-party deobfuscation engines are not included in this starter deployment. The bot explicitly reports these methods as unavailable rather than pretending to deobfuscate a file.
+Actual bytecode decoding, opcode reconstruction, control-flow recovery, full devirtualization, behavior tracing, and third-party deobfuscation engines are not included yet. The new VM Structure Analysis is heuristic static inspection only; it does not recover the original source or prove a specific VM format. The bot explicitly reports unavailable methods rather than pretending to deobfuscate a file.
 
 ## Deploy on Render Free
 

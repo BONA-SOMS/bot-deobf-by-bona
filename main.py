@@ -33,6 +33,8 @@ sessions = {}
 def detect_obfuscator(source: str):
     low = source.lower()
     hits = []
+    if "luaobfuscator.com" in low or "welcome to luaobfuscator" in low:
+        hits.append(("LuaObfuscator.com", "LuaObfuscator banner detected; version and VM format are checked separately."))
     if "luraph" in low or "lpH" in source or "Luraph" in source:
         hits.append(("Luraph-style", "Possible Luraph-family source; version needs engine-level verification."))
     if "prometheus" in low or "prometheus" in source:
@@ -241,6 +243,55 @@ async def show_progress(status_message, completed: int, total: int, stage: str):
     await status_message.edit_text(text)
 
 
+
+def analyze_vm_structure(source: str):
+    """Identify VM-like structure using static text heuristics only; never run Lua."""
+    low = source.lower()
+    findings = []
+    score = 0
+
+    checks = [
+        (bool(re.search(r"function\\s+v\\d+\\s*\\([^)]*\\).*?while\\s+true\\s+do", source, re.S)),
+         "Nested state-machine functions", 1),
+        (bool(re.search(r"local\\s+function\\s+v\\d+\\s*\\([^)]*\\).*?return\\s+function\\s*\\(", source, re.S)),
+         "Function factory / closure-based interpreter pattern", 1),
+        (bool(re.search(r"while\\s+true\\s+do", source)) and bool(re.search(r"if\\s*\\(?[^\\n]{0,100}\\bthen", source)),
+         "Loop-and-branch dispatch pattern", 1),
+        (bool(re.search(r"string\\.byte|\\bbyte\\s*\\(", source)) and bool(re.search(r"string\\.char|\\bchar\\s*\\(", source)),
+         "Byte-oriented string decoding helpers", 1),
+        (bool(re.search(r"table\\.concat|\\bconcat\\s*\\(", source)) and bool(re.search(r"\\bselect\\s*\\(", source)),
+         "Packed constant / variadic helper pattern", 1),
+        (bool(re.search(r"\\bNaN\\b|ldexp", source)) and bool(re.search(r"tonumber|\\bbyte\\b", source)),
+         "Numeric constant or floating-point decoder helpers", 1),
+    ]
+    for matched, label, points in checks:
+        if matched:
+            findings.append(label)
+            score += points
+
+    if "luaobfuscator.com" in low or "welcome to luaobfuscator" in low:
+        findings.insert(0, "LuaObfuscator.com signature/banner")
+        score += 3
+
+    # Look for common VM-related structure names without assuming they are present.
+    if re.search(r"local\\s+function\\s+v\\d+\\s*\\([^)]*\\).*?\\bv\\d+\\s*\\[\\s*\\d+\\s*\\]", source, re.S):
+        findings.append("Indexed instruction / prototype table access")
+        score += 1
+
+    remote_refs = re.findall(r"https?://[^\\s\\\"']+", source, re.I)
+    if remote_refs:
+        findings.append(f"External URL literal(s) found: {len(remote_refs)}")
+    vm_like = score >= 3
+    return {
+        "classification": "VM-like structure detected" if vm_like else "VM not confirmed",
+        "confidence": "heuristic",
+        "score": score,
+        "findings": findings or ["No strong VM structure markers found"],
+        "external_url_count": len(remote_refs),
+        "note": "Static indicators only. This is not bytecode decoding or devirtualization."
+    }
+
+
 def report_for(source: str, filename: str, detections) -> str:
     digest = hashlib.sha256(source.encode("utf-8", "replace")).hexdigest()
     lines = [
@@ -254,7 +305,17 @@ def report_for(source: str, filename: str, detections) -> str:
     ]
     for name, note in detections:
         lines.append(f"• {name}: {note}")
+    vm = analyze_vm_structure(source)
     lines += [
+        "",
+        "VM STRUCTURE ANALYSIS:",
+        f"• Classification: {vm['classification']}",
+        f"• Confidence: {vm['confidence']}",
+        f"• Heuristic score: {vm['score']}",
+    ]
+    lines.extend("• " + item for item in vm["findings"])
+    lines += [
+        "• " + vm["note"],
         "",
         "Safety: the uploaded Lua/Luau source was inspected as text only. It was NOT executed.",
         "Result: detection is heuristic; it does not prove the protector or version.",
@@ -281,6 +342,7 @@ def method_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Deobfuscate (static)", callback_data="method:cleanup")],
         [InlineKeyboardButton("Analyze Only", callback_data="method:analyze")],
+        [InlineKeyboardButton("VM Structure Analysis (static)", callback_data="method:vm")],
         [InlineKeyboardButton("Full Devirtualization (not available yet)", callback_data="method:full")],
         [InlineKeyboardButton("Behavior Tracing (not available yet)", callback_data="method:trace")]
     ])
@@ -377,11 +439,11 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         detections = detect_obfuscator(source)
         await show_progress(status, 3, total, "[3/5] Protector markers analyzed ✅")
 
-        if method == "analyze":
+        if method in ("analyze", "vm"):
             report = report_for(source, filename, detections)
             output = report.encode("utf-8")
-            output_name = filename + ".analysis.txt"
-            caption = "BONA analysis report — static text inspection only."
+            output_name = filename + (".vm-analysis.txt" if method == "vm" else ".analysis.txt")
+            caption = "BONA VM structure report — heuristic static inspection only; no bytecode reconstruction and no code execution." if method == "vm" else "BONA analysis report — static text inspection only."
         elif method == "cleanup":
             cleaned, decoded_count = deobfuscate_static(source)
             output = cleaned.encode("utf-8")

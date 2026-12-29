@@ -69,10 +69,10 @@ async def show_progress(status_message, completed: int, total: int, stage: str):
     bar_filled = percent // 10
     bar = "█" * bar_filled + "░" * (10 - bar_filled)
     text = (
-        "🧩 BONA DEOBF BOT\\n\\n"
-        f"🔢 Binary: {binary}\\n"
-        f"📊 Progress: {percent}%\\n"
-        f"[{bar}]\\n\\n"
+        "🧩 BONA DEOBF BOT\n\n"
+        f"🔢 Binary: {binary}\n"
+        f"📊 Progress: {percent}%\n"
+        f"[{bar}]\n\n"
         f"{stage}"
     )
     await status_message.edit_text(text)
@@ -195,7 +195,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         filename = session["filename"]
         total = 5
         status = await query.message.reply_text(
-            "🧩 BONA DEOBF BOT\\n\\n🔢 Binary: 00000000\\n📊 Progress: 0%\\n[░░░░░░░░░░]\\n\\n⏳ Starting..."
+            "🧩 BONA DEOBF BOT\n\n🔢 Binary: 00000000\n📊 Progress: 0%\n[░░░░░░░░░░]\n\n⏳ Starting..."
         )
         await show_progress(status, 1, total, "[1/5] File loaded and ready ✅")
         await show_progress(status, 2, total, "[2/5] Selected method validated ✅")
@@ -227,7 +227,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             caption=caption
         )
         await status.edit_text(
-            "🧩 BONA DEOBF BOT\\n\\n🔢 Binary: 01100100\\n📊 Progress: 100%\\n[██████████]\\n\\n✅ Finished. Your file has been sent above."
+            "🧩 BONA DEOBF BOT\n\n🔢 Binary: 01100100\n📊 Progress: 100%\n[██████████]\n\n✅ Finished. Your file has been sent above."
         )
         sessions.pop(uid, None)
 
